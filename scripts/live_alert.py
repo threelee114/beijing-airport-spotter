@@ -5,6 +5,7 @@ Zero third-party dependencies (pure Python 3 stdlib).
 """
 
 import argparse
+import html
 import json
 import math
 import os
@@ -522,7 +523,87 @@ def scan_adsb_lol(now_cst: datetime) -> list[dict]:
     return alerts
 
 
-def build_alert_html(alerts: list[dict], now_cst: datetime, sunrise: datetime, sunset: datetime) -> str:
+def _valid_reg(reg: str) -> str:
+    r = (reg or "").strip().upper()
+    if not r or r.startswith("HEX:"):
+        return ""
+    return r
+
+
+def fetch_aircraft_photo(reg: str) -> dict | None:
+    """Fetch latest aircraft sample photo (primary: FR24/JetPhotos, fallback: Airport-Data)."""
+    reg_clean = _valid_reg(reg)
+    if not reg_clean:
+        return None
+    try:
+        q = urllib.parse.urlencode({"query": reg_clean, "fetchBy": "reg", "page": "1", "limit": "1"})
+        req = urllib.request.Request(
+            f"https://api.flightradar24.com/common/v1/flight/list.json?{q}",
+            headers=HEADERS,
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        ac_images = (payload.get("result") or {}).get("response", {}).get("aircraftImages") or []
+        for entry in ac_images:
+            imgs = entry.get("images") or {}
+            cand = (imgs.get("medium") or imgs.get("thumbnails") or [None])[0]
+            if cand and cand.get("src"):
+                return {
+                    "src": cand["src"],
+                    "link": cand.get("link") or f"https://www.jetphotos.com/registration/{urllib.parse.quote(reg_clean)}",
+                    "copyright": cand.get("copyright") or "",
+                    "source": "JetPhotos",
+                }
+    except Exception:
+        pass
+    try:
+        q = urllib.parse.urlencode({"r": reg_clean, "n": "1"})
+        req = urllib.request.Request(
+            f"https://airport-data.com/api/ac_thumb.json?{q}",
+            headers={"User-Agent": HEADERS["User-Agent"], "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        item = (payload.get("data") or [None])[0]
+        if item and item.get("image"):
+            return {
+                "src": item["image"],
+                "link": item.get("link") or f"https://www.jetphotos.com/registration/{urllib.parse.quote(reg_clean)}",
+                "copyright": item.get("photographer") or "",
+                "source": "Airport-Data",
+            }
+    except Exception:
+        pass
+    return None
+
+
+def prefetch_alert_photos(alerts: list[dict], max_workers: int = 4) -> dict[str, dict]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    regs = []
+    seen = set()
+    for a in alerts:
+        r = _valid_reg(a.get("registration") or "")
+        if r and r not in seen:
+            seen.add(r)
+            regs.append(r)
+    if not regs:
+        return {}
+    photo_map: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(regs))) as pool:
+        for reg, photo in zip(regs, pool.map(fetch_aircraft_photo, regs)):
+            if photo:
+                photo_map[reg] = photo
+    return photo_map
+
+
+def build_alert_html(
+    alerts: list[dict],
+    now_cst: datetime,
+    sunrise: datetime,
+    sunset: datetime,
+    photo_map: dict[str, dict] | None = None,
+) -> str:
     rows_html = []
     for a in alerts:
         bg = "#fef2f2" if a["is_ultra"] else "#fffbeb"
@@ -533,6 +614,30 @@ def build_alert_html(alerts: list[dict], now_cst: datetime, sunrise: datetime, s
         if a.get("fr24_url"):
             links.append(f'<a href="{a["fr24_url"]}" style="color:#2563eb;font-size:12px;">FR24 追踪/档案 →</a>')
         links_html = " &nbsp;|&nbsp; ".join(links)
+        reg_clean = _valid_reg(a.get("registration") or "")
+        photo = (photo_map or {}).get(reg_clean) if reg_clean else None
+        if photo and photo.get("src"):
+            credit = html.escape(str(photo.get("copyright") or ""))
+            source = html.escape(str(photo.get("source") or "JetPhotos"))
+            credit_txt = f"© {credit} · {source}" if credit else source
+            photo_td = (
+                '<td style="border:1px solid #e2e8f0;padding:6px;text-align:center;vertical-align:middle;width:152px;">'
+                f'<a href="{html.escape(str(photo["link"]))}" target="_blank" style="text-decoration:none;">'
+                f'<img src="{html.escape(str(photo["src"]))}" width="140" alt="{html.escape(reg_clean)}" '
+                'style="width:140px;height:90px;object-fit:cover;border-radius:6px;border:1px solid #e2e8f0;display:block;margin:0 auto;">'
+                '</a>'
+                f'<div style="font-size:10px;color:#64748b;margin-top:3px;line-height:1.2;">{credit_txt}</div>'
+                '</td>'
+            )
+        elif reg_clean:
+            jp_url = f"https://www.jetphotos.com/registration/{urllib.parse.quote(reg_clean)}"
+            photo_td = (
+                '<td style="border:1px solid #e2e8f0;padding:6px;text-align:center;vertical-align:middle;width:152px;">'
+                f'<a href="{html.escape(jp_url)}" target="_blank" style="font-size:11px;color:#2563eb;text-decoration:none;">JetPhotos 查看→</a>'
+                '</td>'
+            )
+        else:
+            photo_td = '<td style="border:1px solid #e2e8f0;padding:6px;text-align:center;vertical-align:middle;width:152px;color:#94a3b8;font-size:11px;">无注册号</td>'
         rows_html.append(f"""
         <tr style="background-color:{bg};">
           <td style="border:1px solid #e2e8f0;padding:8px;"><strong>{a['eta_str']}</strong><br><span style="font-size:11px;color:#64748b;">{a['airport']}</span></td>
@@ -543,12 +648,12 @@ def build_alert_html(alerts: list[dict], now_cst: datetime, sunrise: datetime, s
             <span style="display:inline-block;font-size:11px;padding:2px 6px;border-radius:4px;background:#fee2e2;color:#991b1b;margin-bottom:4px;">{badge}</span><br>
             {'<br>'.join(a['reasons'])}<br>
             {links_html}
-          </td>
+          </td>{photo_td}
         </tr>""")
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>北京机场实时突发预警</title></head>
-<body style="font-family:'Microsoft YaHei','PingFang SC',Arial,sans-serif;color:#1f2937;max-width:860px;margin:0 auto;padding:18px;background:#f8fafc;">
+<body style="font-family:'Microsoft YaHei','PingFang SC',Arial,sans-serif;color:#1f2937;max-width:960px;margin:0 auto;padding:18px;background:#f8fafc;">
   <div style="background:#ffffff;border-radius:10px;padding:22px;border:1px solid #fecaca;">
     <h2 style="margin:0 0 8px 0;color:#991b1b;border-bottom:2px solid #dc2626;padding-bottom:8px;">
       🚨 北京机场（PEK / PKX）实时突发拍机预警
@@ -565,6 +670,7 @@ def build_alert_html(alerts: list[dict], now_cst: datetime, sunrise: datetime, s
           <th style="border:1px solid #fecaca;padding:8px;text-align:left;">机型 / 注册号</th>
           <th style="border:1px solid #fecaca;padding:8px;text-align:left;">来源 / 动态</th>
           <th style="border:1px solid #fecaca;padding:8px;text-align:left;">触发原因与追踪</th>
+          <th style="border:1px solid #fecaca;padding:8px;text-align:center;width:152px;">参考样张</th>
         </tr>
       </thead>
       <tbody>{''.join(rows_html)}</tbody>
@@ -664,7 +770,8 @@ def main() -> int:
     top_tag = "🚨 极特殊专机/机型" if any(a["is_ultra"] for a in final_alerts) else "⚡ 突发拍机预警"
     first_item = final_alerts[0]
     subject = f"{top_tag}｜{first_item['airport']} {first_item['flight']} ({first_item['aircraft']}) 等 {len(final_alerts)} 条动态"
-    send_email(subject, build_alert_html(final_alerts, now_cst, sunrise, sunset), args.smtp_config)
+    photo_map = prefetch_alert_photos(final_alerts)
+    send_email(subject, build_alert_html(final_alerts, now_cst, sunrise, sunset, photo_map=photo_map), args.smtp_config)
 
     ts_now = time.time()
     for a in final_alerts:
