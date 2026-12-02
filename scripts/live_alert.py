@@ -237,7 +237,7 @@ def is_comac_factory_aircraft(ac_code: str, reg: str, airline: str = "", owner: 
 def scan_fr24_live_arrivals(now_cst: datetime, forecast_keys: set[str]) -> list[dict]:
     alerts = []
     now_ts = int(now_cst.timestamp())
-    for ap in ("PEK", "PKX"):
+    for ap in ("PEK", "PKX", "TSN"):
         for page in (1, 2):
             params = urllib.parse.urlencode({
                 "code": ap.lower(),
@@ -389,7 +389,7 @@ def scan_fr24_live_radar(now_cst: datetime, forecast_keys: set[str]) -> list[dic
         callsign = str(v[16] or "").strip().upper()
 
         dist_km = haversine_km(lat, lon, BEIJING_LAT, BEIJING_LON)
-        heading_to_bjs = dest in {"PEK", "PKX"}
+        heading_to_bjs = dest in {"PEK", "PKX", "TSN"}
         approaching_unlisted = (not dest) and dist_km <= 180 and alt_ft <= 26000 and vspeed <= -200
         if not heading_to_bjs and not approaching_unlisted:
             continue
@@ -656,7 +656,7 @@ def build_alert_html(
 <body style="font-family:'Microsoft YaHei','PingFang SC',Arial,sans-serif;color:#1f2937;max-width:960px;margin:0 auto;padding:18px;background:#f8fafc;">
   <div style="background:#ffffff;border-radius:10px;padding:22px;border:1px solid #fecaca;">
     <h2 style="margin:0 0 8px 0;color:#991b1b;border-bottom:2px solid #dc2626;padding-bottom:8px;">
-      🚨 北京机场（PEK / PKX）实时突发拍机预警
+      🚨 京津机场（PEK / PKX / TSN）实时突发拍机预警
     </h2>
     <p style="margin:6px 0 16px 0;font-size:13px;color:#475569;">
       <strong>检测时间：</strong>{now_cst.strftime('%Y-%m-%d %H:%M')}（北京时间） &nbsp;|&nbsp;
