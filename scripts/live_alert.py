@@ -597,12 +597,57 @@ def prefetch_alert_photos(alerts: list[dict], max_workers: int = 4) -> dict[str,
     return photo_map
 
 
+_CN_DIRS = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
+_BJTJ_RUNWAYS = {
+    "ZBAA": ("PEK", "北京首都 (PEK)", 0, "向北运行（36L/36R/01，由南向北落）", 180, "向南运行（18L/18R/19，由北向南落）"),
+    "ZBAD": ("PKX", "北京大兴 (PKX)", 355, "向北运行（35L/35R/01L，由南向北落）", 175, "向南运行（17L/17R/19R，由北向南落）"),
+    "ZBTJ": ("TSN", "天津滨海 (TSN)", 340, "向北运行（34L/34R，由南向北落）", 160, "向南运行（16L/16R，由北向南落）"),
+}
+
+
+def fetch_live_metar_wind() -> list[dict]:
+    """Fetch current official METAR wind & predicted runway flow for PEK/PKX/TSN in one call."""
+    try:
+        url = "https://aviationweather.gov/api/data/metar?ids=ZBAA,ZBAD,ZBTJ&format=json"
+        req = urllib.request.Request(url, headers={"User-Agent": "RareAir/1.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            rows = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(rows, list):
+            return []
+        by_icao = {}
+        for m in rows:
+            icao = str(m.get("icaoId") or "").upper()
+            wdir, wspd = m.get("wdir"), m.get("wspd")
+            if icao in _BJTJ_RUNWAYS and isinstance(wdir, (int, float)) and isinstance(wspd, (int, float)):
+                iata, label, hdg_a, flow_a, _hdg_b, flow_b = _BJTJ_RUNWAYS[icao]
+                wdir_f, wspd_f = float(wdir), float(wspd)
+                dir_cn = _CN_DIRS[int(((wdir_f % 360) + 22.5) // 45) % 8] + "风"
+                hw_a = wspd_f * math.cos(math.radians(wdir_f - hdg_a))
+                if wspd_f <= 3.0 or abs(hw_a) < 2.0:
+                    flow = f"弱风/侧风（常规参考：{flow_a}）"
+                else:
+                    flow = f"预计{flow_a}" if hw_a > 0 else f"预计{flow_b}"
+                by_icao[icao] = {
+                    "iata": iata,
+                    "label": label,
+                    "dir_cn": dir_cn,
+                    "dir_deg": int(round(wdir_f)) % 360,
+                    "speed_kt": round(wspd_f, 1),
+                    "speed_ms": round(wspd_f * 0.514444, 1),
+                    "flow": flow,
+                }
+        return [by_icao[k] for k in ("ZBAA", "ZBAD", "ZBTJ") if k in by_icao]
+    except Exception:
+        return []
+
+
 def build_alert_html(
     alerts: list[dict],
     now_cst: datetime,
     sunrise: datetime,
     sunset: datetime,
     photo_map: dict[str, dict] | None = None,
+    wind_items: list[dict] | None = None,
 ) -> str:
     rows_html = []
     for a in alerts:
@@ -650,18 +695,34 @@ def build_alert_html(
             {links_html}
           </td>{photo_td}
         </tr>""")
+    wind_html = ""
+    if wind_items:
+        w_lines = "".join(
+            f'<div style="margin:2px 0;"><strong>{html.escape(w["label"])}：</strong>'
+            f'实况METAR {html.escape(w["dir_cn"])}{w["dir_deg"]}° {w["speed_kt"]}kt({w["speed_ms"]}m/s) → '
+            f'<strong>{html.escape(w["flow"])}</strong></div>'
+            for w in wind_items
+        )
+        wind_html = (
+            '<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:10px 14px;margin:0 0 14px 0;font-size:12px;color:#0c4a6e;">'
+            '<div style="font-weight:700;margin-bottom:4px;">🧭 实时风向与预计运行方向（选机位参考）</div>'
+            + w_lines
+            + '<div style="color:#64748b;font-size:11px;margin-top:4px;">* 基于官方实况 METAR 逆风原则推算，实际运行跑道以塔台 / ATIS 为准。</div>'
+            '</div>'
+        )
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>北京机场实时突发预警</title></head>
+<head><meta charset="utf-8"><title>京津机场实时突发预警</title></head>
 <body style="font-family:'Microsoft YaHei','PingFang SC',Arial,sans-serif;color:#1f2937;max-width:960px;margin:0 auto;padding:18px;background:#f8fafc;">
   <div style="background:#ffffff;border-radius:10px;padding:22px;border:1px solid #fecaca;">
     <h2 style="margin:0 0 8px 0;color:#991b1b;border-bottom:2px solid #dc2626;padding-bottom:8px;">
       🚨 京津机场（PEK / PKX / TSN）实时突发拍机预警
     </h2>
-    <p style="margin:6px 0 16px 0;font-size:13px;color:#475569;">
+    <p style="margin:6px 0 12px 0;font-size:13px;color:#475569;">
       <strong>检测时间：</strong>{now_cst.strftime('%Y-%m-%d %H:%M')}（北京时间） &nbsp;|&nbsp;
       <strong>今日北京日出/日落：</strong>{sunrise.strftime('%H:%M')} / {sunset.strftime('%H:%M')}（可拍窗口 {(sunrise - timedelta(hours=1)).strftime('%H:%M')}–{(sunset + timedelta(hours=1)).strftime('%H:%M')}）
     </p>
+    {wind_html}
     <table style="width:100%;border-collapse:collapse;font-size:13px;">
       <thead>
         <tr style="background:#fef2f2;color:#7f1d1d;">
@@ -771,7 +832,8 @@ def main() -> int:
     first_item = final_alerts[0]
     subject = f"{top_tag}｜{first_item['airport']} {first_item['flight']} ({first_item['aircraft']}) 等 {len(final_alerts)} 条动态"
     photo_map = prefetch_alert_photos(final_alerts)
-    send_email(subject, build_alert_html(final_alerts, now_cst, sunrise, sunset, photo_map=photo_map), args.smtp_config)
+    wind_items = fetch_live_metar_wind()
+    send_email(subject, build_alert_html(final_alerts, now_cst, sunrise, sunset, photo_map=photo_map, wind_items=wind_items), args.smtp_config)
 
     ts_now = time.time()
     for a in final_alerts:
