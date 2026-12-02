@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       airports:
-        description: "目标机场三字码，逗号分隔（默认 PEK,PKX；去外地可填如 PVG,SHA 或 CAN 或 CTU,TFU 或 HKG）"
+        description: "目标机场三字码，逗号分隔（默认 PEK,PKX,TSN；去外地可填如 PVG,SHA 或 CAN 或 CTU,TFU 或 HKG）"
         required: false
         default: ""
       target_date:
@@ -58,7 +58,7 @@ jobs:
           SMTP_163_USER: ${{ secrets.SMTP_163_USER }}
           SMTP_163_AUTH_CODE: ${{ secrets.SMTP_163_AUTH_CODE }}
           ALERT_TO_EMAIL: ${{ secrets.ALERT_TO_EMAIL }}
-          TARGET_AIRPORTS: ${{ github.event.inputs.airports || vars.TARGET_AIRPORTS || 'PEK,PKX' }}
+          TARGET_AIRPORTS: ${{ github.event.inputs.airports || vars.TARGET_AIRPORTS || 'PEK,PKX,TSN' }}
           IS_MORNING_DIFF: ${{ github.event.schedule == '0 0 * * *' && '1' || '0' }}
         run: |
           ARGS="--state-dir state --airports ${TARGET_AIRPORTS}"
