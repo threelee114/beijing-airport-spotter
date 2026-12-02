@@ -609,6 +609,7 @@ def esc(s: str) -> str:
 AIRPORT_RUNWAYS: dict[str, tuple[int, str, int, str, str]] = {
     "PEK": (0, "向北运行（36L/36R/01，由南向北落）", 180, "向南运行（18L/18R/19，由北向南落）", "A"),
     "PKX": (355, "向北运行（35L/35R/01L，由南向北落）", 175, "向南运行（17L/17R/19R，由北向南落）", "A"),
+    "TSN": (340, "向北运行（34L/34R，由南向北落）", 160, "向南运行（16L/16R，由北向南落）", "A"),
     "PVG": (345, "向北运行（34L/34R/35L/35R，由南向北落）", 165, "向南运行（16L/16R/17L/17R，由北向南落）", "A"),
     "SHA": (0, "向北运行（36L/36R，由南向北落）", 180, "向南运行（18L/18R，由北向南落）", "A"),
     "CAN": (20, "向北运行（01/02L/02R，由南向北落）", 200, "向南运行（19/20L/20R，由北向南落）", "A"),
@@ -677,7 +678,7 @@ def _fmt_wind_item(airport_code: str, wdir: float | None, wspd_kt: float | None)
 
 
 AIRPORT_ICAO_FALLBACK: dict[str, str] = {
-    "PEK": "ZBAA", "PKX": "ZBAD", "PVG": "ZSPD", "SHA": "ZSSS",
+    "PEK": "ZBAA", "PKX": "ZBAD", "TSN": "ZBTJ", "PVG": "ZSPD", "SHA": "ZSSS",
     "CAN": "ZGGG", "SZX": "ZGSZ", "CTU": "ZUUU", "TFU": "ZUTF",
     "CKG": "ZUCK", "HKG": "VHHH", "HND": "RJTT", "NRT": "RJAA", "ICN": "RKSI",
 }
@@ -1164,7 +1165,7 @@ def filter_summary_diff(summary: dict, prev_keys: set[tuple[str, str, str]], min
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Daily Airport Arrivals & Liveries Digest")
-    parser.add_argument("--airports", default=os.environ.get("TARGET_AIRPORTS") or "PEK,PKX", help="Comma-separated IATA codes (e.g. PEK,PKX or PVG,SHA)")
+    parser.add_argument("--airports", default=os.environ.get("TARGET_AIRPORTS") or "PEK,PKX,TSN", help="Comma-separated IATA codes (e.g. PEK,PKX,TSN or PVG,SHA)")
     parser.add_argument("--date", help="Target date YYYY-MM-DD. Defaults to today if before 12:00 CST, else tomorrow.")
     parser.add_argument("--diff-only", action="store_true", help="Only email newly discovered/assigned flights compared to previous cached digest; skip email if none.")
     parser.add_argument("--min-hour", type=int, default=None, help="Optional minimum local arrival hour (e.g. 10 to exclude arrivals before 10:00).")
@@ -1175,9 +1176,9 @@ def main() -> int:
     args = parser.parse_args()
 
     sys.stdout.reconfigure(encoding="utf-8")
-    airport_codes = [c.strip().upper() for c in (args.airports or "PEK,PKX").split(",") if c.strip()]
+    airport_codes = [c.strip().upper() for c in (args.airports or "PEK,PKX,TSN").split(",") if c.strip()]
     if not airport_codes:
-        airport_codes = ["PEK", "PKX"]
+        airport_codes = ["PEK", "PKX", "TSN"]
 
     now_cst = datetime.now(CST)
     if args.date:
@@ -1314,7 +1315,7 @@ def main() -> int:
     history[service_date] = updated
     keep_dates = {service_date, now_cst.date().isoformat(), (now_cst.date() + timedelta(days=1)).isoformat()}
     write_json(baseline_path, {date: legs for date, legs in history.items() if date in keep_dates})
-    if statuses == {"success"} and set(airport_codes) & {"PEK", "PKX"}:
+    if statuses == {"success"} and set(airport_codes) & {"PEK", "PKX", "TSN"}:
         write_json(arrivals_path, summary)
     return 0
 
