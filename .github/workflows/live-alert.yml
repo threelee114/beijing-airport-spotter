@@ -1,10 +1,8 @@
-name: Live PEK/PKX VIP & Diversion Alert
+name: Live PEK/PKX/TSN VIP & Diversion Alert
 
 on:
-  schedule:
-    # 公开仓库 Actions 无限免费：全天 24 小时每 15 分钟巡检一次
-    # （脚本内置北京每日天文日出/日落过滤：常规目标仅在日出前1h至日落后1h推送，极特殊专机如 AF1/IL-96/AN-124 全天候直通）
-    - cron: "*/15 * * * *"
+  # 由 Cloudflare Workers (rareair-cron) 精准定时通过 workflow_dispatch 唤醒，
+  # 彻底避免 GitHub Actions 免费 schedule 队列被拖延 4-5 小时的问题。
   workflow_dispatch:
 
 permissions:
