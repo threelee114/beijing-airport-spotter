@@ -1,13 +1,14 @@
 name: Daily Arrivals & Liveries Digest
 
 on:
-  schedule:
-    # 每天 UTC 12:00 = 北京时间 20:00（发送次日完整预告）
-    - cron: "0 12 * * *"
-    # 每天 UTC 00:00 = 北京时间 08:00（仅补发昨晚遗漏/今早新排机出的彩绘与亮点，无新增则不发）
-    - cron: "0 0 * * *"
+  # 由 Cloudflare Workers (rareair-cron) 在北京时间 08:00 / 20:00 准点通过 workflow_dispatch 唤醒，
+  # 彻底避免 GitHub Actions 免费 schedule 队列延迟 4-8 小时的问题。
   workflow_dispatch:
     inputs:
+      mode:
+        description: "发送模式：full=完整版（默认，晚8点用），diff=早8点补漏版（仅发>=10点新增）"
+        required: false
+        default: "full"
       airports:
         description: "目标机场三字码，逗号分隔（默认 PEK,PKX,TSN；去外地可填如 PVG,SHA 或 CAN 或 CTU,TFU 或 HKG）"
         required: false
@@ -59,7 +60,7 @@ jobs:
           SMTP_163_AUTH_CODE: ${{ secrets.SMTP_163_AUTH_CODE }}
           ALERT_TO_EMAIL: ${{ secrets.ALERT_TO_EMAIL }}
           TARGET_AIRPORTS: ${{ github.event.inputs.airports || vars.TARGET_AIRPORTS || 'PEK,PKX,TSN' }}
-          IS_MORNING_DIFF: ${{ github.event.schedule == '0 0 * * *' && '1' || '0' }}
+          IS_MORNING_DIFF: ${{ (github.event.inputs.mode == 'diff' || github.event.schedule == '0 0 * * *') && '1' || '0' }}
         run: |
           ARGS="--state-dir state --airports ${TARGET_AIRPORTS}"
           if [ -n "${{ github.event.inputs.target_date }}" ]; then
