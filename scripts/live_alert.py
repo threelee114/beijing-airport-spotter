@@ -110,6 +110,27 @@ VIP_OWNER_KEYWORDS = (
 
 ULTRA_VIP_REGS = {"B-2479", "82-8000", "92-9000", "73-1676", "73-1677", "74-0787", "75-0125"}
 
+# Known regular scheduled routes at specific airports that must NOT bypass 20:00-08:00 quiet hours
+# (even on cold cache start, before 30-day automatic history accumulates >= 2 distinct days).
+KNOWN_REGULAR_AIRPORT_FLIGHTS = {
+    ("PEK", "W579"),   # Mahan Air IKA-PEK scheduled A340-600
+    ("PEK", "IRM79"),  # Mahan Air ICAO callsign
+}
+KNOWN_REGULAR_AIRPORT_OPTYPES = {
+    ("PEK", "W5", "A346"),
+    ("PEK", "IRM", "A346"),
+    ("PEK", "LH", "A346"),
+    ("PEK", "DLH", "A346"),
+    ("TSN", "5X", "MD11"),
+    ("TSN", "UPS", "MD11"),
+    ("TSN", "FX", "MD11"),
+    ("TSN", "FDX", "MD11"),
+    ("PEK", "FX", "MD11"),
+    ("PEK", "FDX", "MD11"),
+}
+REGULAR_HISTORY_DAYS = 30
+REGULAR_MIN_DISTINCT_DAYS = 2
+
 
 def beijing_sunrise_sunset(dt_cst: datetime) -> tuple[datetime, datetime]:
     day_of_year = dt_cst.timetuple().tm_yday
@@ -158,13 +179,17 @@ def http_get_json(url: str, timeout: int = 15) -> dict:
 
 def load_state(state_file: str) -> dict:
     if not os.path.exists(state_file):
-        return {"notified": {}}
+        return {"notified": {}, "regular_history": {}}
     try:
         with open(state_file, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) and "notified" in data else {"notified": {}}
+        if not isinstance(data, dict):
+            return {"notified": {}, "regular_history": {}}
+        data.setdefault("notified", {})
+        data.setdefault("regular_history", {})
+        return data
     except Exception:
-        return {"notified": {}}
+        return {"notified": {}, "regular_history": {}}
 
 
 def save_state(state_file: str, state: dict) -> None:
@@ -173,8 +198,106 @@ def save_state(state_file: str, state: dict) -> None:
     state["notified"] = {
         k: v for k, v in state.get("notified", {}).items() if v.get("ts", 0) >= cutoff
     }
+    day_cutoff = (datetime.now(CST) - timedelta(days=REGULAR_HISTORY_DAYS)).strftime("%Y-%m-%d")
+    cleaned_hist = {}
+    for k, days in (state.get("regular_history") or {}).items():
+        if isinstance(days, list):
+            kept = sorted({str(d) for d in days if str(d) >= day_cutoff})
+            if kept:
+                cleaned_hist[k] = kept
+    state["regular_history"] = cleaned_hist
     with open(state_file, "w", encoding="utf-8") as fh:
         json.dump(state, fh, ensure_ascii=False, indent=2)
+
+
+def _norm_airport_code(ap: str) -> str:
+    s = (ap or "").strip().upper()
+    for code in ("PEK", "PKX", "TSN"):
+        if s == code:
+            return code
+    return ""
+
+
+def _record_regular_keys(history: dict, ap: str, flight: str, airline_code: str, ac_code: str, reg: str, date_str: str) -> None:
+    ap_c = _norm_airport_code(ap)
+    if not ap_c:
+        return
+    keys = []
+    flt = (flight or "").strip().upper()
+    ac = (ac_code or "").strip().upper()
+    al = (airline_code or "").strip().upper()
+    r = (reg or "").strip().upper()
+    if flt and flt != "N/A":
+        keys.append(f"FLT:{ap_c}:{flt}")
+    if al and ac:
+        keys.append(f"OPTYPE:{ap_c}:{al}:{ac}")
+    if r and not r.startswith("HEX:"):
+        keys.append(f"REG:{ap_c}:{r}")
+    for k in keys:
+        days = history.setdefault(k, [])
+        if date_str not in days:
+            days.append(date_str)
+
+
+def ingest_forecast_into_history(forecast_file: str, history: dict) -> None:
+    """Learn regular scheduled airport visitors from daily arrivals.json."""
+    if not os.path.exists(forecast_file):
+        return
+    try:
+        with open(forecast_file, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        date_str = str(data.get("target_date") or "")
+        if not date_str:
+            return
+        for ap_code, ap_data in (data.get("airports") or {}).items():
+            for cat in ("special_liveries", "special_aircraft", "intl_cargo", "rare_airlines"):
+                for f in ap_data.get(cat) or []:
+                    _record_regular_keys(
+                        history,
+                        ap_code,
+                        f.get("flight_number") or f.get("callsign") or "",
+                        f.get("airline_iata") or f.get("airline_icao") or "",
+                        f.get("aircraft_code") or "",
+                        f.get("registration") or "",
+                        date_str,
+                    )
+    except Exception:
+        pass
+
+
+def is_regular_visitor_for_airport(alert: dict, history: dict) -> bool:
+    """Return True if this flight/aircraft regularly visits this specific airport."""
+    if alert.get("category") in {"EMERGENCY", "VIP_ULTRA"}:
+        return False
+    if any("COMAC" in r for r in (alert.get("reasons") or [])):
+        return False
+    ap_c = _norm_airport_code(alert.get("airport") or "")
+    if not ap_c:
+        return False
+    flt = (alert.get("flight") or "").strip().upper()
+    al = (alert.get("airline_code") or "").strip().upper()
+    ac = (alert.get("aircraft_code") or "").strip().upper()
+    reg = (alert.get("registration") or "").strip().upper()
+
+    if (ap_c, flt) in KNOWN_REGULAR_AIRPORT_FLIGHTS:
+        return True
+    if al and ac and (ap_c, al, ac) in KNOWN_REGULAR_AIRPORT_OPTYPES:
+        return True
+    for pref_len in (3, 2):
+        if len(flt) > pref_len and ac and (ap_c, flt[:pref_len], ac) in KNOWN_REGULAR_AIRPORT_OPTYPES:
+            return True
+
+    check_keys = []
+    if flt and flt != "N/A":
+        check_keys.append(f"FLT:{ap_c}:{flt}")
+    if al and ac:
+        check_keys.append(f"OPTYPE:{ap_c}:{al}:{ac}")
+    if reg and not reg.startswith("HEX:"):
+        check_keys.append(f"REG:{ap_c}:{reg}")
+    for k in check_keys:
+        if len(history.get(k) or []) >= REGULAR_MIN_DISTINCT_DAYS:
+            return True
+    return False
 
 
 def load_daily_forecast_keys(forecast_file: str, today_str: str) -> set[str]:
@@ -353,8 +476,10 @@ def scan_fr24_live_arrivals(now_cst: datetime, forecast_keys: set[str]) -> list[
                         "eta_str": eta_cst.strftime("%H:%M"),
                         "flight": flt or callsign or "N/A",
                         "airline": zh_airline(airline_name, airline_iata, owner_name),
+                        "airline_code": airline_iata,
                         "origin": zh_origin(origin_iata, origin_city, origin_country),
                         "aircraft": zh_aircraft(ac_text, ac_code),
+                        "aircraft_code": ac_code,
                         "registration": reg,
                         "status": status_text or ("飞行中" if is_live else "计划"),
                         "reasons": reasons,
@@ -440,8 +565,10 @@ def scan_fr24_live_radar(now_cst: datetime, forecast_keys: set[str]) -> list[dic
                 "eta_str": f"约 {eta_cst.strftime('%H:%M')}",
                 "flight": flt or callsign or hex_code,
                 "airline": "实时雷达目标",
+                "airline_code": (flt[:2] if len(flt) >= 3 and flt[2:].isdigit() else ""),
                 "origin": orig or "未知",
                 "aircraft": ac_code or "未知",
+                "aircraft_code": ac_code,
                 "registration": reg or hex_code,
                 "status": f"距京 {int(dist_km)}km · 高度 {alt_ft}ft · 速度 {gs_kt}kt",
                 "reasons": reasons,
@@ -512,8 +639,10 @@ def scan_adsb_lol(now_cst: datetime) -> list[dict]:
                 "eta_str": f"约 {eta_cst.strftime('%H:%M')}",
                 "flight": callsign or reg or hex_code,
                 "airline": owner or ("军政/特种航空器" if is_mil else "未公开运营商"),
+                "airline_code": "",
                 "origin": f"距京 {int(dist_km)} km",
                 "aircraft": f"{ac_type} {desc}".strip() or "未知机型",
+                "aircraft_code": ac_type,
                 "registration": reg or f"HEX:{hex_code}",
                 "status": f"高度 {alt_ft}ft · 升降率 {baro_rate}fpm · 地速 {int(gs)}kt",
                 "reasons": reasons,
@@ -785,6 +914,8 @@ def main() -> int:
     forecast_file = os.path.join(args.state_dir, "arrivals.json")
     state = load_state(state_file)
     notified = state.get("notified", {})
+    regular_history = state.get("regular_history", {})
+    ingest_forecast_into_history(forecast_file, regular_history)
     forecast_keys = load_daily_forecast_keys(forecast_file, today_str)
 
     raw_alerts = []
@@ -792,14 +923,30 @@ def main() -> int:
     raw_alerts.extend(scan_fr24_live_radar(now_cst, forecast_keys))
     raw_alerts.extend(scan_adsb_lol(now_cst))
 
+    # Record today's airport visits into 30-day regular visitor history before quiet-hours filtering
+    for a in raw_alerts:
+        _record_regular_keys(
+            regular_history,
+            a.get("airport") or "",
+            a.get("flight") or "",
+            a.get("airline_code") or "",
+            a.get("aircraft_code") or "",
+            a.get("registration") or "",
+            today_str,
+        )
+
     is_quiet_hours = (now_cst.hour >= 20) or (now_cst.hour < 8)
     merged = {}
     suppressed_dark = 0
     suppressed_quiet = 0
+    demoted_regular = 0
     for a in raw_alerts:
         key = a["dedup_key"]
         if key in notified:
             continue
+        if a["is_ultra"] and is_regular_visitor_for_airport(a, regular_history):
+            a["is_ultra"] = False
+            demoted_regular += 1
         if is_quiet_hours and not a["is_ultra"]:
             suppressed_quiet += 1
             continue
@@ -820,10 +967,13 @@ def main() -> int:
     print(
         f"[{now_cst.strftime('%Y-%m-%d %H:%M:%S CST')}] "
         f"Beijing sunrise={sunrise.strftime('%H:%M')} sunset={sunset.strftime('%H:%M')} quiet={is_quiet_hours} | "
-        f"raw={len(raw_alerts)}, suppressed_quiet={suppressed_quiet}, suppressed_dark={suppressed_dark}, to_notify={len(final_alerts)}"
+        f"raw={len(raw_alerts)}, demoted_regular={demoted_regular}, suppressed_quiet={suppressed_quiet}, suppressed_dark={suppressed_dark}, to_notify={len(final_alerts)}"
     )
 
+    state["regular_history"] = regular_history
     if not final_alerts or args.dry_run:
+        if not args.dry_run:
+            save_state(state_file, state)
         if args.dry_run and final_alerts:
             print("DRY_RUN: Email skipped.")
         return 0
